@@ -152,6 +152,7 @@ export function toolTraceHistoryMessage(entries: ChatToolTraceEntry[]): ChatMess
     content: [
       'Workspace tool calls you executed earlier in this conversation (most recent last).',
       'File hashes may be stale — re-read a file before editing it.',
+      ...(entries.some(entry => entry.status === 'started') ? ['An interrupted action has an unconfirmed outcome. Check its target, checkpoint, or command log before retrying.'] : []),
       ...lines,
     ].join('\n'),
   }
@@ -167,9 +168,15 @@ export function hasExplicitWorkspaceMutationIntent(message: string): boolean {
   if (!normalized) return false
   if (/(?:只|仅)(?:需|要)?(?:分析|查看|阅读|检查)|先不要(?:修改|编辑|写入|删除)|不要(?:修改|编辑|写入|改动|删除)|只读/.test(normalized)) return false
   if (/(?:do not|don't|without)\s+(?:edit|change|modify|write|delete|remove)|read[- ]only|analysis only/.test(normalized)) return false
-  return /(?:直接|请|帮我|开始|继续|现在).{0,16}(?:修改|编辑|改动|修复|实现|新增|创建|写入|保存|应用|重构|优化|删除|移除)/.test(normalized)
-    || /^(?:修改|编辑|改动|修复|实现|新增|创建|写入|保存|应用|重构|优化|删除|移除)(?:一下|这个|该|工作区|文件|代码|功能|掉)/.test(normalized)
-    || /(?:modify|edit|change|fix|implement|create|write|update|apply|refactor|delete|remove)\b/.test(normalized)
+  // Note: .agents/notes/agent/harness-reliability.md — a recovery nudge requires an action request.
+  const directives = normalized.split(/(?:[。！？;\n]|[,，]?\s*(?:然后|并请|接着|and then\b|then\b))/u)
+  return directives.some(part => {
+    const clause = part.trim()
+    if (/^(?:(?:请你?|帮我|麻烦|直接)\s*)*(?:创建|写|修改|优化|编辑)(?:一(?:首|封|段|篇|份|个))?(?:诗|故事|邮件|文案|段落|摘要|回复)/u.test(clause) && !/文件|保存|写入/.test(clause)) return false
+    if (/^(?:please\s+)?(?:write|create)\s+(?:(?:a|an|the|some)\s+)?(?:poem|story|email|paragraph|summary|reply|draft)\b/.test(clause)) return false
+    return /^(?:(?:请你?|帮我|麻烦你?|可以帮我|能否帮我|现在|开始|继续|直接|先)\s*)*(?:修改|编辑|改动|修复|实现|新增|创建|写入|保存|应用|重构|优化|删除|移除)/u.test(clause)
+      || /^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:directly\s+)?(?:modify|edit|change|fix|implement|create|write|update|apply|refactor|delete|remove)\b/i.test(clause)
+  })
 }
 
 export function workspaceRecoveryPrompt(userRequestedMutation: boolean): string {

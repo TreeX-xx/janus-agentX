@@ -23,13 +23,23 @@ const DEFAULT_COMPACTION_KEEP_UNITS = 1
 const MIN_COMPACTION_KEEP_UNITS = 1
 const MAX_COMPACTION_KEEP_UNITS = 50
 
-/** Provider overflow signals that survive transport normalization. */
-const CONTEXT_OVERFLOW_PATTERN = /context|overflow|too large|too_long|token.*limit|limit.*token|413|431/i
+const CONTEXT_OVERFLOW_PATTERN = /maximum context length|context (?:length|window)(?: (?:is|was|has been))? (?:exceeded|too (?:long|large))|exceed(?:s|ed)? (?:the |your )?(?:maximum )?context (?:window|length)|input (?:is )?too long|context_length_exceeded|\b413 request entity too large\b|SYSTEM_CONTEXT_EXCEEDS_BUDGET/i
 
-/** True for provider-side context exhaustion (retryable once after a forced compact). */
+/** Only input-size failures benefit from spending a compaction round. */
 export function isContextOverflowError(error: unknown): boolean {
-  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error)
-  return CONTEXT_OVERFLOW_PATTERN.test(text)
+  const visited = new Set<unknown>()
+  for (let current = error; current && !visited.has(current);) {
+    visited.add(current)
+    if (typeof current !== 'object') return CONTEXT_OVERFLOW_PATTERN.test(String(current))
+    const item = current as { name?: string; status?: number; statusCode?: number; message?: string; code?: string;
+      data?: { error?: { code?: string } }; cause?: unknown }
+    const status = item.statusCode ?? item.status
+    if (item.name === 'AbortError' || (status && status !== 400 && status !== 413 && status !== 422)) return false
+    if (status === 413 || /^(?:context_length_exceeded|context_window_exceeded|input_too_long)$/.test(item.data?.error?.code ?? item.code ?? '')) return true
+    if (CONTEXT_OVERFLOW_PATTERN.test(item.message ?? '')) return true
+    current = item.cause
+  }
+  return false
 }
 
 /** One-shot LLM call behind compaction; hosts inject the real transport. */
@@ -632,6 +642,7 @@ function layoutContext(
 }
 
 export interface ChatContextBuildOptions {
+  onRemainingBudget?: (tokens: number) => void
   model?: Pick<ModelInfo, 'contextWindow' | 'maxOutputTokens'>
   /** Serialized tool schema/description estimate, reserved alongside messages. */
   toolTokens?: number
@@ -825,10 +836,12 @@ export class ChatSessionRuntime {
           const head = bounded(handoff.content, Math.max(256, (layout.window - usedTokens) * 4 - 64))
           if (usedTokens + estimateTokens(head.value) + 4 <= layout.window) {
             context.splice(at, 0, { role: 'system', content: head.value })
+            usedTokens += estimateTokens(head.value) + 4
           }
         }
       }
     }
+    options.onRemainingBudget?.(Math.max(0, layout.window - usedTokens))
     return context
   }
 }

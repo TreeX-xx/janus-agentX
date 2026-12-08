@@ -17,6 +17,7 @@
  * - empty-response fallback mirrored as a text_delta event
  * - observation capture skipped when aborted
  */
+import { profileOffers, resolveToolProfile, type ToolProfile } from './tool-profile.js'
 import type { ZodType } from 'zod/v3'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
@@ -110,6 +111,7 @@ export interface ChatTurnRequest {
    * Absent = the standard staged offering. Names match loosely: case and
    * dots/underscores/dashes are ignored on both sides.
    */
+  toolProfile?: ToolProfile
   toolAllowlist?: string[]
   /** Host-owned policy, evaluated before any tool (including local tools). */
   toolGate?: (call: { name: string; arguments: unknown }) => Promise<{ block: true; reason: string; terminate?: boolean } | undefined>
@@ -183,7 +185,8 @@ export async function runChatTurn(
   ports: ChatTurnPorts,
   callbacks: {
     onEvent?: (event: ChatAgentEvent) => void
-    /** In-process host display adapter; raw events must not be forwarded to IPC. */
+    /** Awaited journal boundary before side effects and after completed calls. */
+    onToolReceipt?: (entry: ChatToolTraceEntry) => Promise<void>
     onStreamEvent?: (event: AgentStreamEvent) => void
   } = {},
   signal?: AbortSignal,
@@ -200,6 +203,7 @@ export async function runChatTurn(
   // C2: turn-boundary tracking for the max-turns notice (reset per loop run).
   let turnStarts = 0
   let lastTurnToolResults = 0
+  let attemptProgress = false
 
   const workflowMode = request.workflowMode ?? resolveWorkflowXMode(request.messages)
   const workflowCommand = parseWorkflowXCommand(latestUserQuery(request.messages))
@@ -235,32 +239,46 @@ export async function runChatTurn(
     recallTrace = recall.trace
   }
 
+  const listManifests = () => ports.tools.registry.listManifests?.() ?? createToolManifests(ports.tools.registry.list())
+  const extension = (name: string) => name.startsWith('mcp.') && name !== 'mcp.status' && name !== 'mcp.search'
+  const workspaceOptions = { runtime: { executeFunctionCall: (input: Parameters<typeof ports.tools.executeFunctionCall>[0]) =>
+    ports.tools.executeFunctionCall(input, callerId) }, resources: trustedResources, callerId }
   let workspaceTools: ReturnType<typeof createWorkspaceChatTools> | undefined
   const prefixMessages: ChatMessage[] = request.systemPromptPrefix?.trim()
     ? [{ role: 'system', content: request.systemPromptPrefix.trim() }]
     : []
-  if (trustedResources.size > 0 && sourceTag !== 'harness') {
+  const query = latestUserQuery(request.messages)
+  // Explicit restrictions remain in force across workflow switches. Automatic selection yields to a host whitelist or formal workflow.
+  const requestedProfile = request.toolProfile
+  const automatic = requestedProfile === 'auto' && !request.toolAllowlist && workflowMode === 'xdo' && !workflowCommand
+  const profile = sourceTag !== 'harness' && requestedProfile && (requestedProfile !== 'auto' || automatic)
+    ? resolveToolProfile(requestedProfile, query) : undefined
+  if (trustedResources.size > 0 && sourceTag !== 'harness' && (!profile || profile === 'work') && request.toolAllowlist?.length !== 0) {
     prefixMessages.push({ role: 'system', content: workflowXPrompt(workflowMode) })
   }
   const allowlistedTools = request.toolAllowlist
     ? new Set(request.toolAllowlist.map(normalizeOfferedToolName))
     : null
   const isToolAllowed = (name: string): boolean =>
-    !allowlistedTools || allowlistedTools.has(normalizeOfferedToolName(name))
+    (!allowlistedTools || allowlistedTools.has(normalizeOfferedToolName(name)))
+    && (!profile || profileOffers(profile, name))
+  const todoEnabled = endpoint.supportsFunctionCalling !== false && isToolAllowed(TODOWRITE_TOOL_NAME)
+  const askEnabled = endpoint.supportsFunctionCalling !== false && isToolAllowed(ASKUSER_TOOL_NAME) && (!request.toolProfile || !!ports.question)
+  const localGuidance = { todo: todoEnabled, ask: askEnabled }
   // Resolve the per-conversation session first: the todo snapshot below must
   // reflect pre-turn state, and loop-time `todo_write` calls write back here.
   const chatSession = request.chatSession ?? new ChatSessionRuntime()
   const todoStateMessage = formatTodoStateMessage(chatSession.getTodos())
-  const todoMessage: ChatMessage | null = todoStateMessage
+  const todoMessage: ChatMessage | null = todoEnabled && todoStateMessage
     ? { role: 'system', content: todoStateMessage }
     : null
   let promptMessages: ChatMessage[]
-  if (trustedResources.size > 0) {
+  if (trustedResources.size > 0 && profile !== 'chat') {
+    if (request.toolAllowlist?.some(name => /^mcp[._-]/i.test(name))) await ports.tools.prepareAllowlist?.(request.toolAllowlist, signal)
     const traceHistory = toolTraceHistoryMessage(
       Array.isArray(toolTraces) ? toolTraces.slice(-TOOL_TRACE_MAX_ENTRIES) : [],
     )
-    const allToolManifests = ports.tools.registry.listManifests?.()
-      ?? createToolManifests(ports.tools.registry.list())
+    const allToolManifests = listManifests()
     // Note: tools sorted + frozen for cache affinity — see .agents/notes/agent/history/context-efficiency.md
     // Registry order is host-dependent; a stable order keeps the system prefix + tool array identical across turns.
     const sortedManifests = [...allToolManifests].sort((left, right) =>
@@ -277,30 +295,24 @@ export async function runChatTurn(
     // Each gated schema costs ~120-200 tokens every turn via history replay,
     // while a missing publish tool degrades to a one-line ask, not a failure.
     const queryForStaging = latestUserQuery(withRecall)
-    const needsManagement = hasExplicitWorkspaceMutationIntent(queryForStaging)
-      || /(?:commit|push|pull|publish|merge|deploy|stage\b)/i.test(queryForStaging)
-      || (Array.isArray(toolTraces) && toolTraces.some((entry) =>
-        entry.status === 'completed' && WORKSPACE_MUTATION_TOOLS.has(entry.toolName)))
+    const needsManagement = /(?:\b(?:commit|push|pull|publish|merge|deploy|stage|unstage)\b|提交|推送|拉取|暂存|发布|部署|项目配置|(?:start|stop|configure) (?:the )?(?:project|process)|启动|停止)/i.test(queryForStaging)
     const gatedTools = needsManagement ? undefined : new Set([
       'git_stage', 'git_unstage', 'git_commit', 'git_pull', 'git_push',
       'project_generate_config', 'project_apply_config',
       'project_start_process', 'project_stop_process',
     ])
-    const offeredTools = createWorkspaceChatTools({
-      runtime: { executeFunctionCall: (input) => ports.tools.executeFunctionCall(input, callerId) },
-      resources: trustedResources,
-      callerId,
-      toolManifests: sortedManifests,
-    })
+    const discovery = sortedManifests.some(manifest => manifest.canonicalName === 'mcp.search')
+    const offeredTools = createWorkspaceChatTools({ ...workspaceOptions, toolManifests: sortedManifests.filter(manifest =>
+      isToolAllowed(manifest.providerName) && (!discovery || !extension(manifest.canonicalName) || !!allowlistedTools)) })
     workspaceTools = Object.fromEntries(
       Object.entries(offeredTools).filter(([name]) =>
-        implemented.has(name) && (gatedTools === undefined || !gatedTools.has(name)) && isToolAllowed(name)),
+        implemented.has(name) && (allowlistedTools || gatedTools === undefined || !gatedTools.has(name)) && isToolAllowed(name)),
     ) as typeof offeredTools
     const activeToolManifests = Object.freeze(sortedManifests
       .filter((manifest) => Object.hasOwn(workspaceTools ?? {}, manifest.providerName)))
     promptMessages = [
       ...prefixMessages,
-      { role: 'system', content: buildChatSystemPrompt({ resources: trustedResources, toolManifests: activeToolManifests }) },
+      { role: 'system', content: buildChatSystemPrompt({ resources: trustedResources, toolManifests: activeToolManifests, localGuidance }) },
       ...(traceHistory ? [traceHistory] : []),
       ...(todoMessage ? [todoMessage] : []),
       ...withRecall,
@@ -308,7 +320,7 @@ export async function runChatTurn(
   } else {
     promptMessages = [
       ...prefixMessages,
-      { role: 'system', content: buildChatSystemPrompt({ resources: trustedResources, toolManifests: [] }) },
+      { role: 'system', content: buildChatSystemPrompt({ resources: trustedResources, toolManifests: [], localGuidance }) },
       ...(todoMessage ? [todoMessage] : []),
       ...withRecall,
     ]
@@ -320,7 +332,7 @@ export async function runChatTurn(
     [...WORKSPACE_MUTATION_TOOLS].some((mutating) =>
       normalizeOfferedToolName(mutating) === normalizeOfferedToolName(name)))
 
-  if (trustedResources.size > 0 && endpoint.supportsFunctionCalling === false) {
+  if (trustedResources.size > 0 && profile !== 'chat' && endpoint.supportsFunctionCalling === false) {
     throw new Error(`Model "${endpoint.modelId}" does not support Function Calling required by attached workspaces`)
   }
 
@@ -333,7 +345,7 @@ export async function runChatTurn(
 
   const userRequestedMutation = hasExplicitWorkspaceMutationIntent(latestUserQuery(promptMessages))
   let recoveryIssued = false
-  const closeout = sourceTag !== 'harness' && workflowMode === 'xdo' ? new WorkflowXCloseout() : undefined
+  const closeout = sourceTag !== 'harness' && (!profile || profile === 'work') && workflowMode === 'xdo' ? new WorkflowXCloseout() : undefined
   // Open todos get one reminder per progress state, then return control.
   // One-shot failure-repair nudge: fires once per turn when the loop ends a
   // round without tool calls while fixable tool errors are still unaddressed.
@@ -430,8 +442,8 @@ export async function runChatTurn(
     ...sortedWorkspaceModelTools,
     ...Object.fromEntries(localTools.map(tool => [tool.name, { description: tool.description, parameters: tool.parameters }])),
     ...(workflowEnabled ? { workflow_execute: { description: workflowTool.description, parameters: workflowParameters } } : {}),
-    ...(isToolAllowed(TODOWRITE_TOOL_NAME) ? { [TODOWRITE_TOOL_NAME]: todoModelTool } : {}),
-    ...(isToolAllowed(ASKUSER_TOOL_NAME) ? { [ASKUSER_TOOL_NAME]: askModelTool } : {}),
+    ...(todoEnabled ? { [TODOWRITE_TOOL_NAME]: todoModelTool } : {}),
+    ...(askEnabled ? { [ASKUSER_TOOL_NAME]: askModelTool } : {}),
   }
   const runtimeLoopTools = workspaceTools
     ? createJanusRuntimeToolsForResources(ports.tools, trustedResources, { callerId, preview: createToolPreview })
@@ -443,27 +455,50 @@ export async function runChatTurn(
     ...runtimeLoopTools,
     ...localTools,
     ...(workflowEnabled ? [workflowTool] : []),
-    ...(isToolAllowed(TODOWRITE_TOOL_NAME) ? [todoLoopTool] : []),
-    ...(isToolAllowed(ASKUSER_TOOL_NAME) ? [askLoopTool] : []),
+    ...(todoEnabled ? [todoLoopTool] : []),
+    ...(askEnabled ? [askLoopTool] : []),
   ]
   for (const tool of loopTools) {
     if (tool.name === ASKUSER_TOOL_NAME) tool.runLast = true
   }
 
   // Count the actual schema shape, not Zod internals (whose shape is a function).
-  const toolTokens = estimateContextTokens(JSON.stringify(Object.entries(modelTools).map(([name, tool]) => ({
+  const schemaTokens = () => estimateContextTokens(JSON.stringify(Object.entries(modelTools).map(([name, tool]) => ({
     name, description: tool.description,
     parameters: zodToJsonSchema(tool.parameters as unknown as ZodType),
   }))))
   const contextOptions = {
     model: { contextWindow: endpoint.contextWindow, maxOutputTokens: endpoint.maxOutputTokens },
-    toolTokens,
+    toolTokens: schemaTokens(),
   }
 
+  const buildStream = () => createVercelStream({ model: endpoint.model, tools: modelTools, streamTextFn: ports.streamTextFn,
+    ...(endpoint.effort ? { effort: endpoint.effort } : {}) })
+  const promoteDiscoveredTools = (output: unknown) => {
+    const matches = (output as { tools?: Array<{ name: string }> } | undefined)?.tools
+    if (!Array.isArray(matches)) return
+    const names = new Set(matches.slice(0, 6).map(match => match?.name))
+    const added = listManifests().filter(manifest => extension(manifest.canonicalName) && names.has(manifest.canonicalName)
+      && isToolAllowed(manifest.providerName) && !Object.hasOwn(modelTools, manifest.providerName))
+    if (!added.length) return
+    const definitions = createWorkspaceChatTools({ ...workspaceOptions, toolManifests: added })
+    const promoted = new Set(added.map(manifest => manifest.providerName))
+    const schemas = Object.fromEntries([...promoted].sort().map(name => [name, definitions[name]]))
+    Object.assign(modelTools, createVercelModelTools(schemas))
+    const adapters = createJanusRuntimeToolsForResources(ports.tools, trustedResources, { callerId, preview: createToolPreview })
+      .filter(tool => promoted.has(tool.name))
+    runtimeLoopTools.push(...adapters)
+    loopTools.push(...adapters)
+    contextOptions.toolTokens = schemaTokens()
+    loopConfig.stream = buildStream()
+  }
+
+  let resultSpace = 10_000
   let resumeMessages = modelMessages
   const loopConfig: Parameters<typeof runJanusAgentLoop>[1] = {
     tools: loopTools,
-    stream: createVercelStream({ model: endpoint.model, tools: modelTools, streamTextFn: ports.streamTextFn, ...(endpoint.effort ? { effort: endpoint.effort } : {}) }),
+    toolResultBudget: count => Math.max(1, Math.min(10_000, Math.floor(resultSpace / count))),
+    stream: buildStream(),
     transformContext: async (context, signal) => {
       resumeMessages = context
       // Single-summary compaction absorbs newly evicted turns; the head
@@ -479,7 +514,7 @@ export async function runChatTurn(
         }
       }
       return chatSession.buildContext(context, {
-        ...contextOptions,
+        ...contextOptions, onRemainingBudget: tokens => { resultSpace = tokens },
       })
     },
     maxTurns,
@@ -501,12 +536,22 @@ export async function runChatTurn(
       if (call.name === ASKUSER_TOOL_NAME && askCallsThisTurn >= ASK_MAX_CALLS_PER_TURN) {
         return { block: true, reason: `ask_user budget exhausted (max ${ASK_MAX_CALLS_PER_TURN} calls per turn). Proceed with the answers so far and state assumptions.` }
       }
+      const runtimeTool = runtimeLoopTools.find(tool => tool.name === call.name)
+      if (runtimeTool?.executionMode === 'sequential' || call.name === 'workflow_execute') {
+        await callbacks.onToolReceipt?.({ turnId: requestId, callId: call.id, toolName: runtimeTool?.canonicalName ?? call.name,
+          workspaceId: workspaceId ?? soleResource?.[0] ?? '', status: 'started', summary: 'Outcome pending; verify the target before repeating.' })
+      }
       return undefined
     },
     afterToolCall: async ({ call, result }) => {
       const runtimeResult = result.details as ToolResult | undefined
+      const recordReceipt = async (entry: ChatToolTraceEntry) => {
+        const receipt = { ...entry, turnId: requestId, callId: call.id }
+        executedToolTraces.push(receipt)
+        await callbacks.onToolReceipt?.(receipt)
+      }
       if (call.name === 'workflow_execute') {
-        executedToolTraces.push({ toolName: call.name, workspaceId: workspaceId ?? soleResource?.[0] ?? '',
+        await recordReceipt({ toolName: call.name, workspaceId: workspaceId ?? soleResource?.[0] ?? '',
           status: result.isError ? 'failed' : 'completed', summary: result.content })
       }
       // A successful mutation can repair the precondition of an identical
@@ -515,20 +560,21 @@ export async function runChatTurn(
         && (WORKSPACE_MUTATION_TOOLS.has(runtimeResult.toolName) || runtimeResult.toolName === 'command.run')) failedCalls.clear()
       if (result.isError && runtimeResult?.reasonCode !== 'TARGET_CHANGED') failedCalls.set(callKey(call), 1)
       else if (!result.isError) failedCalls.delete(callKey(call))
+      if (runtimeResult?.toolName === 'mcp.search' && runtimeResult.status === 'completed') promoteDiscoveredTools(runtimeResult.output)
       if (runtimeResult?.toolName) {
         closeout?.record(runtimeResult, call.arguments)
         chatSession.recordToolResult(runtimeResult)
-        executedToolTraces.push(toolTraceEntryFromResult(runtimeResult, requestId))
+        await recordReceipt(toolTraceEntryFromResult(runtimeResult, requestId))
         return result
       }
       if (localTools.some(tool => tool.name === call.name)) {
-        executedToolTraces.push({ toolName: call.name, workspaceId: '', status: result.isError ? 'failed' : 'completed', summary: result.content })
+        await recordReceipt({ toolName: call.name, workspaceId: '', status: result.isError ? 'failed' : 'completed', summary: result.content })
       }
       // Local `ask_user` has no runtime ToolResult: record a compact trace
       // so history/resume shows what was confirmed.
       const askDetails = (result.details as { askUser?: AskUserAnswer } | undefined)?.askUser
       if (call.name === ASKUSER_TOOL_NAME && askDetails) {
-        executedToolTraces.push({
+        await recordReceipt({
           toolName: ASKUSER_TOOL_NAME,
           workspaceId: workspaceId ?? '',
           status: askDetails.status === 'answered' ? 'completed' : result.isError ? 'failed' : 'cancelled',
@@ -559,7 +605,7 @@ export async function runChatTurn(
         (todo) => todo.status === 'pending' || todo.status === 'in_progress',
       )
       const todoProgress = JSON.stringify([chatSession.getTodos(), executedToolTraces.filter((entry) => entry.status === 'completed').length])
-      if (openTodos.length > 0 && todoProgress !== lastTodoNudgeState) {
+      if (todoEnabled && openTodos.length > 0 && todoProgress !== lastTodoNudgeState) {
         lastTodoNudgeState = todoProgress
         followUps.push({ role: 'system', content: todoResumePrompt(openTodos.length) })
       }
@@ -583,7 +629,8 @@ export async function runChatTurn(
     },
     onEvent: (loopEvent) => {
       if (signal?.aborted) return
-      if (loopEvent.type === 'turn_start') turnStarts += 1
+      if (loopEvent.type === 'turn_start') { turnStarts += 1; attemptProgress = false }
+      if (['message_update', 'reasoning_update', 'tool_call_start', 'tool_call_update', 'tool_call_ready'].includes(loopEvent.type)) attemptProgress = true
       // Note: repair follows execution errors, not domain status — see .agents/notes/agent/module.md
       if (loopEvent.type === 'tool_execution_end') {
         if (loopEvent.isError && !/denied|cancelled/i.test(loopEvent.result.content)) repairableCalls.add(loopEvent.call.id)
@@ -621,7 +668,7 @@ export async function runChatTurn(
       onEvent({ type: 'stream_end', requestId, cancelled: true })
       return { requestId, text: streamedText, toolTraces: executedToolTraces, recallTrace, cancelled: true, todos: chatSession.getTodos(), compacted }
     }
-    if (!isContextOverflowError(error) || !request.compactionSummarizer) throw error
+    if (attemptProgress || !isContextOverflowError(error) || !request.compactionSummarizer) throw error
     try {
       if (await chatSession.maybeCompact(
         resumeMessages,

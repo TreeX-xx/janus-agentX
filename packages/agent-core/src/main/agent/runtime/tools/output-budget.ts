@@ -30,9 +30,15 @@ export function parseOutputTokenBudget(value: unknown, toolName: string): number
 
 /** Drop trailing items until the joined text fits the budget; keeps at least one item. */
 export function fitItemsToBudget<T>(items: T[], toText: (item: T) => string, maxTokens: number): { items: T[]; truncated: boolean } {
-  let end = items.length
-  while (end > 1 && estimateOutputTokens(items.slice(0, end).map(toText).join('\n')) > maxTokens) {
-    end -= 1
+  let quarters = 0
+  let end = 0
+  for (const item of items) {
+    const text = toText(item)
+    const nonAscii = text.match(/[^\x00-\x7f]/gu)?.length ?? 0
+    const next = quarters + Number(end > 0) + text.length + 3 * nonAscii
+    if (end && next > maxTokens * 4) break
+    quarters = next
+    end += 1
   }
   return { items: items.slice(0, end), truncated: end < items.length }
 }
@@ -49,22 +55,26 @@ export const MODEL_TEXT_MAX_LINES = 2000
 export const MODEL_TEXT_MAX_BYTES = 50 * 1024
 
 /** Cap model-facing text head-first; the hint must name the narrower re-query. */
-export function truncateModelText(text: string, hint: string): string {
-  const lines = text.split('\n')
-  let kept = lines
-  let truncated = false
-  if (kept.length > MODEL_TEXT_MAX_LINES) {
-    kept = kept.slice(0, MODEL_TEXT_MAX_LINES)
-    truncated = true
+export function truncateModelText(text: string, hint: string, maxTokens = DEFAULT_OUTPUT_TOKEN_BUDGET): string {
+  // Note: .agents/notes/agent/harness-reliability.md — reserve space for the notice and stop on a code-point boundary.
+  const tokenCap = Math.max(1, Math.min(MAX_OUTPUT_TOKEN_BUDGET, Math.floor(maxTokens)))
+  if (text.length < Math.min(tokenCap, MODEL_TEXT_MAX_BYTES / 3, MODEL_TEXT_MAX_LINES)) return text
+  function prefix(value: string, bytes: number, quarters: number, lines: number): string {
+    let end = 0
+    for (const char of value) {
+      bytes -= Buffer.byteLength(char)
+      quarters -= char.charCodeAt(0) <= 127 ? 1 : 4 + char.length - 1
+      if (char === '\n') lines -= 1
+      if (bytes < 0 || quarters < 0 || lines < 1) break
+      end += char.length
+    }
+    return value.slice(0, end)
   }
-  let out = kept.join('\n')
-  while (out.length > 0 && Buffer.byteLength(out, 'utf-8') > MODEL_TEXT_MAX_BYTES) {
-    const cut = Math.max(1, Math.floor(kept.length * 0.9))
-    if (cut >= kept.length) break
-    kept = kept.slice(0, cut)
-    out = kept.join('\n')
-    truncated = true
-  }
-  if (!truncated) return text
-  return `${out}\n\n(Output truncated to ${MODEL_TEXT_MAX_LINES} lines/${MODEL_TEXT_MAX_BYTES / 1024}KB. ${hint})`
+  const initial = prefix(text, MODEL_TEXT_MAX_BYTES, tokenCap * 4, MODEL_TEXT_MAX_LINES)
+  if (initial.length === text.length) return text
+  const notice = prefix('(Output truncated. ' + hint + ')', MODEL_TEXT_MAX_BYTES, tokenCap * 4, MODEL_TEXT_MAX_LINES)
+  const remaining = tokenCap * 4 - estimateOutputTokens(notice) * 4 - 1
+  if (remaining <= 0) return notice
+  return prefix(initial, MODEL_TEXT_MAX_BYTES - Buffer.byteLength(notice) - 1, remaining,
+    MODEL_TEXT_MAX_LINES - notice.split('\n').length) + '\n' + notice
 }

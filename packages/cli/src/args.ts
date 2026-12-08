@@ -18,6 +18,8 @@ export interface ChatOptions {
   model?: string
   provider?: string
   baseUrl?: string
+  protocol?: 'responses' | 'chat-completions'
+  toolProfile?: 'auto' | 'chat' | 'read' | 'work'
   apiKey?: string
   /** Explicit catalog file. Undefined = headless stays file-free (flags/env only). */
   config?: string
@@ -34,6 +36,8 @@ export interface TuiOptions {
   model?: string
   provider?: string
   baseUrl?: string
+  protocol?: 'responses' | 'chat-completions'
+  toolProfile?: 'auto' | 'chat' | 'read' | 'work'
   apiKey?: string
   /** Explicit catalog file. Undefined = default file; --no-config disables it. */
   config?: string
@@ -67,6 +71,8 @@ interface SharedOptions {
   model?: string
   provider?: string
   baseUrl?: string
+  protocol?: 'responses' | 'chat-completions'
+  toolProfile?: 'auto' | 'chat' | 'read' | 'work'
   apiKey?: string
   config?: string
   noConfig?: boolean
@@ -122,6 +128,18 @@ function parseSharedFlag(
     }
     case '--no-config': {
       shared.noConfig = true
+      return undefined
+    }
+    case '--protocol': {
+      const value = takeValue()
+      if (value !== 'responses' && value !== 'chat-completions') return 'Expected --protocol responses|chat-completions'
+      shared.protocol = value
+      return undefined
+    }
+    case '--tool-profile': {
+      const value = takeValue()
+      if (value !== 'auto' && value !== 'chat' && value !== 'read' && value !== 'work') return 'Expected --tool-profile auto|chat|read|work'
+      shared.toolProfile = value
       return undefined
     }
     case '--base-url': {
@@ -221,6 +239,8 @@ function parseChat(argv: string[], cwd: string): ParsedArgs {
       model: shared.model,
       provider: shared.provider,
       baseUrl: shared.baseUrl,
+      protocol: shared.protocol,
+      toolProfile: shared.toolProfile,
       apiKey: shared.apiKey,
       config: shared.config,
       maxTurns: shared.maxTurns,
@@ -257,6 +277,8 @@ function parseTui(argv: string[], cwd: string): ParsedArgs {
       model: shared.model,
       provider: shared.provider,
       baseUrl: shared.baseUrl,
+      protocol: shared.protocol,
+      toolProfile: shared.toolProfile,
       apiKey: shared.apiKey,
       config: shared.config,
       noConfig: shared.noConfig,
@@ -299,7 +321,7 @@ export function helpText(): string {
   return [
     'janus - standalone Janus agent CLI (dialogue + workspace tools, no Electron)',
     '',
-    '  janus [tui] [-C <dir>] [-m <id>] [-p <provider>] [--base-url <url>] [--api-key <key>]',
+    '  janus [tui] [-C <dir>] [-m <id>] [-p <provider>] [--base-url <url>] [--api-key <key>] [--protocol <responses|chat-completions>] [--tool-profile <auto|chat|read|work>]',
     '            [--config <path> | --no-config]',
     '            [--max-turns <n>] [--timeout-ms <ms>] [--approval-mode auto-run|per-action|plan]',
     '            [--effort <none|minimal|low|medium|high|xhigh|max|ultra>]',
@@ -309,7 +331,7 @@ export function helpText(): string {
     '      Reasoning effort falls back to JANUS_EFFORT (default medium). Inspect with /status, switch with /effort.',
     '      Provider keys: --api-key > <apiKeyEnv> > JANUS_API_KEY. Inspect with /status.',
     '      Starts without a model/API key; chat turns then fail until set (/model <id>, /connect).',
-    '  janus chat [--workspace <dir>] [--model <id>] [--provider <id>] [--base-url <url>] [--api-key <key>]',
+    '  janus chat [--workspace <dir>] [--model <id>] [--provider <id>] [--base-url <url>] [--api-key <key>] [--protocol <responses|chat-completions>] [--tool-profile <auto|chat|read|work>]',
     '             [--config <path>]',
     '             [--max-turns <n>] [--timeout-ms <ms>] [--approval-mode auto-run]',
     '             [--effort <none|minimal|low|medium|high|xhigh|max|ultra>]',

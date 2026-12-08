@@ -20,7 +20,7 @@ export interface JanusRuntimeToolHost {
       evidenceConfidence?: 'unknown' | 'low' | 'medium' | 'high'
       preview?: ApprovalPreview
     }
-  }, callerId?: string): Promise<ToolResult>
+  }, callerId?: string, signal?: AbortSignal): Promise<ToolResult>
 }
 
 export type JanusRuntimeAgentTool = JanusAgentTool & {
@@ -50,8 +50,7 @@ function asInput(value: unknown): Record<string, unknown> {
 
 function resultContent(result: ToolResult): string {
   const value = toolResultToModelValue(result)
-  if (typeof value === 'string') return value
-  try { return JSON.stringify(value) } catch { return String(value) }
+  return typeof value === 'string' ? value : JSON.stringify(value) ?? ''
 }
 
 function resultToAgentResult(result: ToolResult): JanusAgentToolResult {
@@ -101,7 +100,7 @@ function createRuntimeTool(
           evidenceConfidence: 'medium',
           ...(preview ? { preview: preview(manifest.canonicalName, forwarded) } : {}),
         },
-      }, callerId)
+      }, callerId, signal)
       return resultToAgentResult(result)
     },
   }

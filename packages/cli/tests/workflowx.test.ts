@@ -28,6 +28,11 @@ it.each(['xdel', 'xflow'])('runs /%s through real CLI child sessions, preserves 
     onApproval: async request => { approvals.push(request.toolName); return true },
     streamTextFn: async options => {
       const prompt = String([...options.messages].reverse().find(message => message.role === 'user')?.content ?? '')
+      if (prompt.startsWith('Independent evaluator:')) {
+        const { criteria, checks } = JSON.parse(prompt.split('\n').at(-1)!)
+        const plan = { tests: [{ name: 'rerun the accepted verification', criteria, checkId: checks[0].id }] }
+        return { textStream: (async function* () { yield JSON.stringify(plan) })() }
+      }
       if (prompt.startsWith('Implement the pinned')) {
         if (!created) { created = true; return call('workspace_create', { path: 'src/new.txt', content: 'implemented' }) }
         return text('implemented')

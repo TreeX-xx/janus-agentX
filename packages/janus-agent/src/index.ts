@@ -61,3 +61,4 @@ export { listRuns, loadRun, readLaunches, readLease, recordLaunch } from './harn
 export { prepareTaskTurn, verifyTaskExecution, executeTaskExecution, taskManifestHash } from './harness/task-execution.js'
 export { loadReceipt } from './harness/run-store.js'
 export type { TaskTurnContext, TaskVerificationPorts } from './harness/task-execution.js'
+export { resolveToolProfile, type ToolProfile } from './orchestrator/tool-profile.js'

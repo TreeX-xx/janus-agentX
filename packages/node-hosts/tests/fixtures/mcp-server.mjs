@@ -1,11 +1,20 @@
+import { writeFile } from 'node:fs/promises'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 const server = new Server({ name: 'test', version: '1' }, { capabilities: { tools: {} } })
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  if (process.argv[2]) {
+    await new Promise(resolve => setTimeout(resolve, Number(process.argv[3])))
+    return { tools: Array.from({ length: Number(process.argv[2]) }, (_, i) => ({ name: 'lookup_' + i,
+      description: 'Return a matching record from the example catalog.',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false } })) }
+  }
+  return { tools: [
   { name: 'echo', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false } },
   { name: 'wait', inputSchema: { type: 'object', additionalProperties: false } },
-] }))
+  ] }
+})
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   if (request.params.name === 'wait') await new Promise(resolve => {
     const timer = setTimeout(resolve, 30000)
@@ -14,3 +23,5 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   return { content: [{ type: 'text', text: request.params.arguments?.text ?? 'done' }] }
 })
 await server.connect(new StdioServerTransport())
+
+if (process.env.JANUS_TEST_PID_FILE) await writeFile(process.env.JANUS_TEST_PID_FILE, String(process.pid))

@@ -748,12 +748,13 @@ describe('App', () => {
 
   it('renders file previews under mutation tool cards', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'janus-app-preview-'))
+    const store = memoryConversationStore()
     let calls = 0
     const session = await CliSession.create({
       workspace: dir,
       model: 'm',
       apiKey: 'k',
-      store: memoryConversationStore(),
+      store,
       streamTextFn: (async () => {
         calls += 1
         if (calls === 1) {
@@ -784,11 +785,15 @@ describe('App', () => {
     )
     try {
       await typeLine(stdin, 'create new.txt')
-      await waitForFrame(() => (lastFrame() ?? '').includes('new.txt · (+1 -0) · checkpoint'))
+      await waitForFrame(() => (lastFrame() ?? '').includes('new.txt · (+1 -0)'))
       const frame = lastFrame() ?? ''
       // Outcome caption plus new-file content preview, inline under the card.
-      expect(frame).toContain('new.txt · (+1 -0) · checkpoint')
+      expect(frame).toContain('new.txt · (+1 -0)')
       expect(frame).toContain('+hello preview')
+      const trace = (await store.list())[0].toolTraces.find(entry => entry.toolName === 'workspace.create')
+      expect(trace?.status).toBe('completed')
+      if (trace?.checkpointId) expect(frame).toContain('checkpoint ' + trace.checkpointId.slice(0, 8))
+      else expect(frame).not.toContain(' · checkpoint')
     } finally {
       unmount()
       await session.close()

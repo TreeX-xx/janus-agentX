@@ -7,6 +7,7 @@ interface WorkspacePromptResource {
 export interface SystemPromptBuilderInput {
   resources: Map<string, WorkspacePromptResource>
   toolManifests: readonly ToolManifest[]
+  localGuidance?: { todo: boolean; ask: boolean }
 }
 
 /**
@@ -38,6 +39,11 @@ export function buildChatSystemPrompt(input: SystemPromptBuilderInput): string {
     .sort((left, right) => left.providerName.localeCompare(right.providerName))
     .map((manifest) =>
       `- ${manifest.providerName} [${manifest.actionRisk}]`)
+  const names = new Set(input.toolManifests.map(manifest => manifest.providerName))
+  const guidance = [
+    ...(input.localGuidance?.todo ? [TODO_GUIDANCE] : []),
+    ...(input.localGuidance?.ask ? [ASK_GUIDANCE] : []),
+  ]
   const base = [
     'You are JanusX, a workspace agent that coordinates user requests, authorized tools, and workspace evidence into verifiable work.',
     'You are not the filesystem, shell, or approval system. All external actions must use enabled tools and remain subject to JanusX Runtime policy, approval, audit, and checkpoints.',
@@ -46,7 +52,7 @@ export function buildChatSystemPrompt(input: SystemPromptBuilderInput): string {
   ]
 
   if (resources.length === 0 || tools.length === 0) {
-    return [...base, 'No workspace tools are enabled for this request. Answer from conversation and recalled knowledge only; do not claim workspace actions.', TODO_GUIDANCE, ASK_GUIDANCE].join('\n')
+    return [...base, 'No workspace tools are enabled for this request. Answer from conversation and recalled knowledge only; do not claim workspace actions.', ...guidance].join('\n')
   }
 
   return [
@@ -58,12 +64,11 @@ export function buildChatSystemPrompt(input: SystemPromptBuilderInput): string {
     ...tools,
     'Omit workspaceId when a single workspace is attached; with several attached, every tool call must name one. Tool schemas define the required parameters.',
     'Use tools only for attached-workspace evidence or the user-requested action. Do not preload or vectorize the workspace.',
-    'Route by query kind: error text, symbol, or content queries go straight to flat workspace_search content with path/glob filters; use mode=files and glob only for filename queries, and workspace_overview only when the checkout shape itself is the question. Pass withContext:true only when surrounding lines are needed for an edit; the first hit per file already carries the file hash. Batch independent lookups. Prefer search over walking the tree when looking for code, symbols, or text. Read only needed line ranges, and treat returned content plus its hash as current evidence. When workspace_read returns truncated:true, continue with offset=nextOffset until the needed lines are covered; never re-read offset=1 to guess later content.',
-    'For an existing-file change: read the target first; use the latest expectedHash with the smallest exact replacement or single-file unified diff; then verify. If approval is denied or required but not granted, stop that action and explain. Do not retry a denied action.',
-    'For deletions: locate the target first; prefer workspace_delete over shell rm (previewed, audited, checkpointed for restore); non-empty directories need recursive:true; the workspace root, .janusX state, and sensitive paths are refused.',
-    'For commands, pass program and args separately. Do not use shell syntax. Nonzero, timed-out, or truncated output is not a successful result. For long builds prefer background execution and poll for output; sync output is only a tail preview, page the full log file with workspace_read (offset/limit).',
+    ...(names.has('workspace_search') ? ['Route by query kind: error text, symbol, or content queries go straight to flat workspace_search content with path/glob filters; use mode=files and glob only for filename queries, and workspace_overview only when the checkout shape itself is the question. Pass withContext:true only when surrounding lines are needed for an edit; the first hit per file already carries the file hash. Batch independent lookups. Prefer search over walking the tree when looking for code, symbols, or text. Read only needed line ranges, and treat returned content plus its hash as current evidence. When workspace_read returns truncated:true, continue with offset=nextOffset until the needed lines are covered; never re-read offset=1 to guess later content.'] : []),
+    ...(names.has('workspace_edit') ? ['For an existing-file change: read the target first; use the latest expectedHash with the smallest exact replacement or single-file unified diff; then verify. If approval is denied or required but not granted, stop that action and explain. Do not retry a denied action.'] : []),
+    ...(names.has('workspace_delete') ? ['For deletions: locate the target first; prefer workspace_delete over shell rm (previewed, audited, checkpointed for restore); non-empty directories need recursive:true; the workspace root, .janusX state, and sensitive paths are refused.'] : []),
+    ...(names.has('command_run') ? ['For commands, pass program and args separately. Do not use shell syntax. Nonzero, timed-out, or truncated output is not a successful result. For long builds prefer background execution and poll for output; sync output is only a tail preview, page the full log file with workspace_read (offset/limit).'] : []),
     'Claim an action succeeded only when its tool result reports completion.',
-    TODO_GUIDANCE,
-    ASK_GUIDANCE,
+    ...guidance,
   ].join('\n')
 }

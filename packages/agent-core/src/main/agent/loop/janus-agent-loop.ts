@@ -1,3 +1,4 @@
+import { truncateModelText } from '../runtime/tools/output-budget'
 import type { AgentUsage, NormalizedProviderError } from '../stream/types'
 
 /**
@@ -116,6 +117,7 @@ export interface JanusAgentLoopConfig {
   getFollowUpMessages?: (context: { turn: number; messages: JanusAgentMessage[] }) => Promise<JanusAgentMessage[]>
   /** pi parity: graceful stop after a completed turn, before steering/follow-up queues. */
   shouldStopAfterTurn?: (context: JanusShouldStopAfterTurnContext, signal: AbortSignal) => Promise<boolean>
+  toolResultBudget?: (batchSize: number) => number
   maxTurns?: number
   onEvent?: (event: JanusAgentEvent) => void
 }
@@ -168,8 +170,8 @@ function errorResult(error: unknown): JanusAgentToolResult {
   }
 }
 
-function toolMessage(call: JanusToolCall, result: JanusAgentToolResult): JanusAgentMessage {
-  return { role: 'tool', content: result.content, toolCallId: call.id, toolName: call.name }
+function toolMessage(call: JanusToolCall, result: JanusAgentToolResult, maxTokens?: number): JanusAgentMessage {
+  return { role: 'tool', content: truncateModelText(result.content, 'Request a smaller range or a narrower result.', maxTokens), toolCallId: call.id, toolName: call.name }
 }
 
 export async function runJanusAgentLoop(
@@ -177,7 +179,6 @@ export async function runJanusAgentLoop(
   config: JanusAgentLoopConfig,
   signal: AbortSignal = new AbortController().signal,
 ): Promise<JanusAgentMessage[]> {
-  const tools = new Map(config.tools.map((tool) => [tool.name, tool]))
   const messages = [...initialMessages]
   const emit = (event: JanusAgentEvent) => config.onEvent?.(event)
   const maxTurns = Math.max(1, config.maxTurns ?? 20)
@@ -250,6 +251,8 @@ export async function runJanusAgentLoop(
         continue
       }
 
+      const tools = new Map(config.tools.map(tool => [tool.name, tool]))
+      const resultBudget = config.toolResultBudget?.(toolCalls.length)
       const toolResults: JanusAgentMessage[] = []
       // pi parity: stop only when EVERY finalized result in the batch sets
       // terminate:true; mixed batches continue normally.
@@ -270,21 +273,21 @@ export async function runJanusAgentLoop(
           const result = errorResult(call.validationError)
           emit({ type: 'tool_execution_end', call, result, isError: true })
           terminateFlags.push(false)
-          return toolMessage(call, result)
+          return toolMessage(call, result, resultBudget)
         }
         const tool = tools.get(call.name)
         if (!tool) {
           const result = errorResult(`Unknown tool: ${call.name}`)
           emit({ type: 'tool_execution_end', call, result, isError: true })
           terminateFlags.push(false)
-          return toolMessage(call, result)
+          return toolMessage(call, result, resultBudget)
         }
         const before = config.beforeToolCall ? await config.beforeToolCall({ call, tool, turn }, signal) : undefined
         if (before?.block) {
           const result = { content: before.reason ?? 'Tool call blocked', isError: true, terminate: before.terminate }
           emit({ type: 'tool_execution_end', call, result, isError: true })
           terminateFlags.push(before.terminate === true)
-          return toolMessage(call, result)
+          return toolMessage(call, result, resultBudget)
         }
 
         let result: JanusAgentToolResult
@@ -299,35 +302,33 @@ export async function runJanusAgentLoop(
         result = overridden ?? result
         emit({ type: 'tool_execution_end', call, result, isError: result.isError === true })
         terminateFlags.push(result.terminate === true)
-        return toolMessage(call, result)
+        return toolMessage(call, result, resultBudget)
       }
 
-      const parallelCalls = toolCalls.filter((call) => tools.get(call.name)?.executionMode === 'parallel')
-      const sequentialCalls = toolCalls
-        .filter((call) => tools.get(call.name)?.executionMode !== 'parallel')
-        // Stable: deferred (`runLast`) tools settle after in-flight effects.
-        .sort((a, b) => Number(tools.get(a.name)?.runLast === true) - Number(tools.get(b.name)?.runLast === true))
+      // Note: .agents/notes/agent/harness-reliability.md — a mutation is a barrier for later reads.
+      const orderedCalls = [...toolCalls].sort((a, b) =>
+        Number(tools.get(a.name)?.runLast === true) - Number(tools.get(b.name)?.runLast === true))
       // Note: all preemption boundaries preserve call/result pairing — see .agents/notes/agent/module.md
       const skipCalls = (calls: JanusToolCall[]) => {
         for (const skipped of calls) {
-          const result = { content: 'Tool call skipped: superseded by a steered follow-up message.', isError: true }
+          const result = { content: signal.aborted ? 'Tool call skipped: turn cancelled.' : 'Tool call skipped: superseded by a steered follow-up message.', isError: true }
           emit({ type: 'tool_execution_end', call: skipped, result, isError: true })
           terminateFlags.push(false)
-          toolResults.push(toolMessage(skipped, result))
+          toolResults.push(toolMessage(skipped, result, resultBudget))
         }
       }
-      if (drainSteering()) {
-        skipCalls(toolCalls)
-      } else {
-        toolResults.push(...await Promise.all(parallelCalls.map(execute)))
-        const steeredAfterParallel = drainSteering()
-        for (let index = 0; index < sequentialCalls.length; index += 1) {
-          if (steeredAfterParallel || drainSteering()) {
-            skipCalls(sequentialCalls.slice(index))
-            break
-          }
-          toolResults.push(await execute(sequentialCalls[index]))
+      for (let index = 0; index < orderedCalls.length;) {
+        if (signal.aborted || drainSteering()) {
+          skipCalls(orderedCalls.slice(index))
+          break
         }
+        let end = index + 1
+        if (tools.get(orderedCalls[index].name)?.executionMode === 'parallel') {
+          while (end < orderedCalls.length && tools.get(orderedCalls[end].name)?.executionMode === 'parallel'
+            && !tools.get(orderedCalls[end].name)?.runLast) end += 1
+        }
+        toolResults.push(...await Promise.all(orderedCalls.slice(index, end).map(execute)))
+        index = end
       }
       messages.push(...toolResults, ...pendingInject)
       emit({ type: 'turn_end', turn, message: streamed.message, toolResults })

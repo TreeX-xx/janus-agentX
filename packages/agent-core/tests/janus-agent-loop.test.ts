@@ -4,6 +4,21 @@ import { AgentSteeringPort, runJanusAgentLoop, type JanusAgentEvent, type JanusA
 const userMessage: JanusAgentMessage = { role: 'user', content: 'start' }
 
 describe('JanusAgentLoop', () => {
+  it('orders contiguous parallel reads around mutation barriers', async () => {
+    let value = 'old'
+    const observed: string[] = []
+    const calls = ['read', 'write', 'read', 'read'].map((name, i) => ({ id: String(i), name, arguments: {} }))
+    const result = await runJanusAgentLoop([userMessage], {
+      maxTurns: 1,
+      tools: [
+        { name: 'write', execute: async () => { value = 'new'; return { content: value } } },
+        { name: 'read', executionMode: 'parallel', execute: async () => { observed.push(value); return { content: value } } },
+      ],
+      stream: async () => ({ message: { role: 'assistant', content: '', toolCalls: calls }, toolCalls: calls }),
+    })
+    expect(observed).toEqual(['old', 'new', 'new'])
+    expect(result.filter(item => item.role === 'tool').map(item => item.toolCallId)).toEqual(['0', '1', '2', '3'])
+  })
   it.each(['before-tools', 'after-parallel'])('pairs skipped calls when steering arrives %s', async (boundary) => {
     const port = new AgentSteeringPort()
     const events: JanusAgentEvent[] = []

@@ -492,6 +492,8 @@ async function handleCommand(state: ReplState, command: string, args: string[]):
         workspace: dir,
         model: state.session.getModelId(),
         baseUrl: state.options.baseUrl,
+        protocol: state.options.protocol,
+        toolProfile: state.options.toolProfile,
         apiKey: state.session.getApiKey() ?? state.options.apiKey,
         maxTurns: undefined,
         timeoutMs: state.options.timeoutMs,
@@ -633,8 +635,7 @@ export async function runRepl(options: TuiOptions, io: ReplIO = {}): Promise<num
   if (!created.hasApiKey()) {
     stderr('janus: no API key — entering without model access. Set one with /connect, --api-key, or JANUS_API_KEY.\n')
   }
-  // Every restart begins with a new empty conversation; previous ones are
-  // dropped. An explicit --conversation id opts back into resume.
+  // A blank startup keeps previous conversations available to resume.
   if (!options.conversationId) {
     await created.startFreshConversation()
   }

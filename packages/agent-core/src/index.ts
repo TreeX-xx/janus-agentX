@@ -100,6 +100,12 @@ export type {
   WorkspaceChatToolOptions,
 } from './main/agent/chat-tools/workspace-chat-tools'
 export { checkpointManager, CheckpointManager } from './main/agent/checkpoint/checkpoint-manager'
+export { configureWorkspaceStorageEvents } from './main/lib/workspace-storage'
+export { WorkspaceIoQueue, workspaceIo, writeIoFile, readIoFile, createIoWriteStream, IO_BATCH_FILES, IO_WAITING_TASKS, IO_BACKGROUND_REST_MS } from './main/lib/workspace-io'
+export type { IoBatch, IoOptions } from './main/lib/workspace-io'
+export { configureWorkspaceStorage, resolveWorkspaceStorage, useWorkspaceStorage, workspaceStorageInUse, assertWorkspaceStorageAvailable, suspendWorkspaceStorage } from './main/lib/workspace-storage'
+export type { WorkspaceStorage, WorkspaceStorageResolver } from './main/lib/workspace-storage'
+export { commandLogReadTool } from './main/lib/command-log'
 export type { CheckpointEngine, ChangedFileRecord, ChangedFileStatus, RestoreScope } from './main/agent/checkpoint/types'
 export { janusWorkspaceFs, isTextBuffer } from './main/agent/environment/janus-workspace-fs'
 export type { ResolveWorkspaceRoot, RunEventSink, HostIpcEvent } from './main/agent/ports'
@@ -120,3 +126,5 @@ export type {
 
 export { toolSchemaToZod } from './main/agent/runtime/tool-schema'
 export type { ToolJsonSchema } from './main/agent/runtime/tool-schema'
+
+export { truncateModelText } from './main/agent/runtime/tools/output-budget'
