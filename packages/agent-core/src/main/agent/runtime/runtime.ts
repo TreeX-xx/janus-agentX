@@ -70,7 +70,7 @@ export class WorkspaceAgentRuntime {
     return this.publicSession(session)
   }
 
-  async executeTool(input: ExecuteToolInput, callerId = 'internal'): Promise<ToolResult> {
+  async executeTool(input: ExecuteToolInput, callerId = 'internal', signal?: AbortSignal): Promise<ToolResult> {
     const session = this.sessions.get(input.sessionId)
     if (!session) throw new Error('Unknown session')
     const correlationId = input.call.correlationId ?? randomUUID()
@@ -79,11 +79,11 @@ export class WorkspaceAgentRuntime {
     let complete!: () => void
     const activeCall = new Promise<void>((resolve) => { complete = resolve })
     session.activeCalls.add(activeCall)
-    try { return await this.executeActiveTool(session, input, correlationId, callerId) }
+    try { return await this.executeActiveTool(session, input, correlationId, callerId, signal ? AbortSignal.any([session.controller.signal, signal]) : session.controller.signal) }
     finally { session.activeCalls.delete(activeCall); complete(); this.endSessionWhenIdle(session) }
   }
 
-  private async executeActiveTool(session: ActiveSession, input: ExecuteToolInput, correlationId: string, callerId: string): Promise<ToolResult> {
+  private async executeActiveTool(session: ActiveSession, input: ExecuteToolInput, correlationId: string, callerId: string, signal: AbortSignal): Promise<ToolResult> {
     let tool: RegisteredTool
     let executionInput: Record<string, unknown>
     try {
@@ -121,7 +121,7 @@ export class WorkspaceAgentRuntime {
       return result
     }
     if (policyDecision.outcome === 'approval-required') {
-      if (session.status !== 'running' || session.controller.signal.aborted) {
+      if (session.status !== 'running' || signal.aborted) {
         const result = this.result(session, tool.name, correlationId, 'cancelled', undefined, 'Session cancelled', undefined, undefined, 'APPROVAL_CANCELLED', policyRecord)
         this.emit({ type: 'tool-cancelled', result }); return result
       }
@@ -151,8 +151,12 @@ export class WorkspaceAgentRuntime {
       let resolveOutcome!: (outcome: ApprovalOutcome) => void
       const outcomePromise = new Promise<ApprovalOutcome>((resolve) => { resolveOutcome = resolve })
       session.pending.set(approvalId, { resolve: resolveOutcome, callerId, expected: { workspaceId: session.workspace.workspaceId, sessionId: session.id, correlationId, toolName: tool.name, actionRisk: tool.actionRisk } })
-      this.emit({ type: 'approval-requested', request })
+      const cancelApproval = () => { session.pending.delete(approvalId); resolveOutcome('cancelled') }
+      signal.addEventListener('abort', cancelApproval, { once: true })
+      if (signal.aborted) cancelApproval()
+      else this.emit({ type: 'approval-requested', request })
       const outcome = await outcomePromise
+      signal.removeEventListener('abort', cancelApproval)
       policyDecision = settleApprovalDecision(policyDecision, outcome)
       policyRecord = await this.recordPolicyDecision(session, correlationId, tool.name, executionInput, policyDecision)
       if (outcome !== 'approved') {
@@ -161,24 +165,24 @@ export class WorkspaceAgentRuntime {
         this.emit({ type: timedOut ? 'tool-timed-out' : 'tool-cancelled', result }); return result
       }
     }
-    if (session.status !== 'running' || session.controller.signal.aborted) {
+    if (session.status !== 'running' || signal.aborted) {
       const result = this.result(session, tool.name, correlationId, 'cancelled', undefined, 'Session cancelled')
       this.emit({ type: 'tool-cancelled', result }); return result
     }
     const startedAt = new Date().toISOString(); this.emit({ type: 'tool-started', sessionId: session.id, correlationId, toolName: tool.name, startedAt })
     const executionController = new AbortController()
     const abortExecution = () => executionController.abort()
-    session.controller.signal.addEventListener('abort', abortExecution, { once: true })
+    signal.addEventListener('abort', abortExecution, { once: true })
     try {
-      if (session.status !== 'running' || session.controller.signal.aborted) throw new Error('Tool execution cancelled')
-      const output = await this.withTimeout(Promise.resolve(tool.execute(executionInput, { workspaceId: session.workspace.workspaceId, workspaceRoot: session.workspace.workspaceRoot, signal: executionController.signal })), session.timeoutMs, session.controller.signal, executionController)
+      if (session.status !== 'running' || signal.aborted) throw new Error('Tool execution cancelled')
+      const output = await this.withTimeout(Promise.resolve(tool.execute(executionInput, { workspaceId: session.workspace.workspaceId, workspaceRoot: session.workspace.workspaceRoot, signal: executionController.signal })), session.timeoutMs, signal, executionController)
       const result = this.result(session, tool.name, correlationId, 'completed', redactWorkingValue(output), undefined, undefined, startedAt, policyDecision.reasonCode, policyRecord)
       // Broadcast a display-redacted copy; the caller (model tool loop) needs the
       // working output intact or hash-bound edits can never match the file again.
       this.emit({ type: 'tool-completed', result: { ...result, output: redactPolicyValue(result.output) } }); return result
     } catch (error) {
       const timedOut = error instanceof ToolTimeoutError
-      const status = timedOut ? 'timed-out' : session.controller.signal.aborted ? 'cancelled' : 'failed'
+      const status = timedOut ? 'timed-out' : signal.aborted ? 'cancelled' : 'failed'
       // C2: a tool timeout fails only that call — the session stays usable.
       // Bricking the session forced a CLI restart for one slow command; the
       // timed-out execution itself is already aborted by withTimeout above.
@@ -190,7 +194,7 @@ export class WorkspaceAgentRuntime {
       const result = this.result(session, tool.name, correlationId, status, undefined, sanitizePolicyText(error instanceof Error ? error.message : error), undefined, startedAt, errorCode ?? policyDecision.reasonCode, policyRecord)
       this.emit({ type: timedOut ? 'tool-timed-out' : status === 'cancelled' ? 'tool-cancelled' : 'tool-failed', result }); return result
     } finally {
-      session.controller.signal.removeEventListener('abort', abortExecution)
+      signal.removeEventListener('abort', abortExecution)
     }
   }
 
@@ -213,7 +217,7 @@ export class WorkspaceAgentRuntime {
     this.emit({ type: 'session-updated', session: this.publicSession(session) })
     return this.publicSession(session)
   }
-  executeFunctionCall(input: ExecuteToolInput, callerId = 'internal'): Promise<ToolResult> { return this.executeTool({ ...input, call: { ...input.call, source: 'function-calling' } }, callerId) }
+  executeFunctionCall(input: ExecuteToolInput, callerId = 'internal', signal?: AbortSignal): Promise<ToolResult> { return this.executeTool({ ...input, call: { ...input.call, source: 'function-calling' } }, callerId, signal) }
   executePlannerStep(input: ExecuteToolInput, callerId = 'internal'): Promise<ToolResult> { return this.executeTool({ ...input, call: { ...input.call, source: 'planner' } }, callerId) }
   getSession(id: string): AgentSession | null { const session = this.sessions.get(id); return session ? this.publicSession(session) : null }
   queryPolicyAudit(query: PolicyAuditQuery = {}): Promise<PolicyDecisionRecord[]> { return this.auditStore.query(query) }

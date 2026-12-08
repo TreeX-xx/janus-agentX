@@ -407,11 +407,11 @@ describe('SystemPromptBuilder', () => {
     expect(prompt).not.toContain('C:/project')
     expect(prompt).toContain('Do not preload or vectorize the workspace')
     expect(prompt).toContain('Do not retry a denied action')
-    expect(prompt).toContain('Prefer search over walking the tree')
-    expect(prompt).toContain('prefer background execution')
+    expect(prompt).not.toContain('Prefer search over walking the tree')
+    expect(prompt).not.toContain('prefer background execution')
     expect(prompt).toContain("Respond in the user's language")
-    expect(prompt).toContain('prefer workspace_delete over shell rm')
-    expect(prompt).toContain('recursive:true')
+    expect(prompt).not.toContain('prefer workspace_delete over shell rm')
+    expect(prompt).not.toContain('recursive:true')
   })
 
   it('does not claim tool access when a workspace has no active manifest', () => {

@@ -97,6 +97,7 @@ export interface ChatSteerCancelInput {
 
 /** One executed workspace tool call, replayed into the next turn's history so the model keeps its working context. */
 export interface ChatToolTraceEntry {
+  callId?: string
   toolName: string
   workspaceId: string
   status: string

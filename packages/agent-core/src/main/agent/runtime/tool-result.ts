@@ -180,7 +180,7 @@ function workspaceMutationModelValue(toolName: string, output: Record<string, un
   return `${head}${sha ? ` sha=${sha}` : ''}${checkpoint}`
 }
 
-export function toolResultToModelValue(result: ToolResult): unknown {
+function projectToolResult(result: ToolResult): unknown {
   if (result.status === 'completed') {
     const output = asRecord(result.output)
     if (output && result.toolName === 'command.run') return commandRunModelValue(output)
@@ -223,4 +223,15 @@ export function toolResultToModelValue(result: ToolResult): unknown {
     reasonCode: result.reasonCode,
     error: result.error || `${result.toolName} ${result.status}`,
   }
+}
+
+// Note: .agents/notes/agent/harness-reliability.md — enforce the cap for direct SDK tools as well as the agent loop.
+export function toolResultToModelValue(result: ToolResult): unknown {
+  const value = projectToolResult(result)
+  let text: string | undefined
+  try { text = typeof value === 'string' ? value : JSON.stringify(value) }
+  catch { return '(Tool result could not be serialized. Request a text result.)' }
+  if (text === undefined) return value
+  const bounded = truncateModelText(text, 'Request a smaller range or a narrower result.')
+  return bounded === text ? value : bounded
 }

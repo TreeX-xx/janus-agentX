@@ -1,3 +1,4 @@
+import { REVIEW_TEST_PLAN_INSTRUCTIONS } from '@janus-agent/harness-core'
 /**
  * @file Resident session over the janus-agent dialogue/tool-call loop.
  * @description Owns one `WorkspaceAgentRuntime` + one agent session + the
@@ -13,7 +14,7 @@
 import { statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { basename, join, resolve } from 'node:path'
-import { streamChatModel } from './model-stream.js'
+import { createStoredResponseStream, streamChatModel } from './model-stream.js'
 import { toDisplayEvent, type CliDisplayEvent } from './tool-display.js'
 import {
   createAgentRuntime,
@@ -22,10 +23,10 @@ import {
 } from '@janus-agent/agent-core'
 import { TOOL_TRACE_MAX_ENTRIES } from '@janus-agent/chat-core'
 import type { ChatTodoItem } from '@janus-agent/chat-core'
-import { runChatTurn, type AskUserPortAnswer, type AskUserPortRequest, type ChatTurnPorts, type ChatTurnResult, type TaskTurnContext, type TaskVerificationPorts } from '@janus-agent/janus-agent'
+import { runChatTurn, type AskUserPortAnswer, type AskUserPortRequest, type ChatTurnPorts, type ChatTurnResult, type ChatTurnRequest, type TaskTurnContext, type TaskVerificationPorts } from '@janus-agent/janus-agent'
 import type { CompactionSummarizer } from '@janus-agent/chat-core'
 import type { JanusAgentMessage } from '@janus-agent/agent-core'
-import { createChatModel } from './model.js'
+import { createChatModel, resolveProtocol } from './model.js'
 import { FALLBACK_MODEL_LIMITS, resolveModelLimits } from './model-limits.js'
 import { saveAuthFile } from './auth.js'
 import { JobManager, registerNodeHostTools, connectConfiguredMcp, type McpToolManager } from '@janus-agent/node-hosts'
@@ -86,6 +87,8 @@ export interface CliSessionConfig {
   workspace: string
   model?: string
   baseUrl?: string
+  protocol?: ProviderEntry['protocol']
+  toolProfile?: NonNullable<ChatTurnRequest['toolProfile']>
   apiKey?: string
   maxTurns?: number
   timeoutMs?: number
@@ -101,6 +104,8 @@ export interface CliSessionConfig {
   providerId?: string
   /** Persist provider/model defaults on switch. Null/undefined = skip. */
   configPath?: string | null
+  /** Explicit user-owned MCP catalog location. */
+  mcpConfigPath?: string
   /** Per-provider keys (auth.json). Undefined = none. */
   authKeys?: Record<string, string>
   /** Where auth keys persist on /connect. Null/undefined = memory only. */
@@ -158,6 +163,8 @@ export class CliSession {
   private readonly onAuthError?: (error: unknown) => void
   private onApproval?: (prompt: ApprovalPrompt, signal: AbortSignal) => Promise<boolean>
   private onQuestion?: (prompt: QuestionPrompt, signal: AbortSignal) => Promise<AskUserPortAnswer>
+  private protocolOverride?: ProviderEntry['protocol']
+  private toolProfile: NonNullable<ChatTurnRequest['toolProfile']> = 'auto'
   private readonly baseUrlOverride?: string
   /** From the --api-key flag (wins over env; session key wins over this). */
   private readonly flagApiKey: string | undefined
@@ -349,7 +356,7 @@ export class CliSession {
         },
       },
       tools: {
-        executeFunctionCall: (input, callerId) => runtime.executeTool(input, callerId),
+        executeFunctionCall: (input, callerId, signal) => runtime.executeTool(input, callerId, signal),
         registry: {
           list: () => runtime.registry.list(),
           listManifests: () => createToolManifests(runtime.registry.list()),
@@ -392,8 +399,11 @@ export class CliSession {
       envEffort,
       effortId,
     })
+    session.protocolOverride = config.protocol
+    session.toolProfile = config.toolProfile ?? 'auto'
     session.rebuildTransport()
-    session.mcp = await connectConfiguredMcp(runtime.registry)
+    session.mcp = await connectConfiguredMcp(runtime.registry, config.mcpConfigPath, { defer: true })
+    ports.tools.prepareAllowlist = (names, signal) => session.mcp!.prepareAllowlist(names, signal)
     session.workflowSessionIds = workflowSessionIds
     return session
   }
@@ -494,7 +504,7 @@ export class CliSession {
     const apiKey = this.effectiveKey()
     if (!apiKey) return
     const baseURL = this.getEffectiveBaseUrl()
-    const model = createChatModel({ baseURL, apiKey, modelId })
+    const model = createChatModel({ baseURL, apiKey, modelId, protocol: this.protocolOverride ?? entry.protocol })
     const previous = this.ports.model
     const effort = this.effortId
     const limits = this.resolveLimits(entry, modelId)
@@ -1029,6 +1039,10 @@ export class CliSession {
     try {
       if (task) signal?.throwIfAborted()
       await postJanusxHook({ ...hookBase, event: 'UserPromptSubmit', message: prompt, raw: { hook: 'send-turn' } })
+      const provider = this.activeEntry()
+      const storedResponses = !this.hasCustomTransport && provider.incrementalResponses
+        && resolveProtocol(this.getEffectiveBaseUrl(), this.protocolOverride ?? provider.protocol) === 'responses'
+      const turnPorts = storedResponses ? { ...this.ports, streamTextFn: createStoredResponseStream() } : this.ports
       let result: ChatTurnResult
       try {
         result = await runChatTurn(
@@ -1038,6 +1052,7 @@ export class CliSession {
           providerId: 'cli',
           modelId,
           sourceTag: task?.sourceTag ?? 'janus-chat',
+          toolProfile: task ? undefined : this.toolProfile,
           ...(task ? { systemPromptPrefix: task.systemPromptPrefix, toolAllowlist: task.toolAllowlist, toolGate: task.toolGate } : {}),
           conversationId: record.data.id,
           workspaceId: CLI_WORKSPACE_ID,
@@ -1052,9 +1067,16 @@ export class CliSession {
           chatSession: record.chatSession,
           compactionSummarizer: this.buildCompactionSummarizer() ?? undefined,
         },
-        this.ports,
+        turnPorts,
         {
           onEvent: (event) => callbacks.onEvent?.({ requestId, event }),
+          // Note: .agents/notes/agent/harness-reliability.md — effects survive interruption before the next stream.
+          onToolReceipt: async entry => {
+            record.data.messages = requestMessages
+            record.data.toolTraces = [...record.data.toolTraces.filter(prior =>
+              prior.turnId !== entry.turnId || prior.callId !== entry.callId), entry].slice(-TOOL_TRACE_MAX_ENTRIES)
+            await registry.persist(record.data.id)
+          },
           onStreamEvent: (event) => {
             if (!callbacks.onDisplayEvent) return
             const display = toDisplayEvent(event)
@@ -1104,7 +1126,6 @@ export class CliSession {
           raw: { hook: 'send-turn' },
         })
         record.data.messages = [...requestMessages, { role: 'assistant' as const, content: result.text }]
-        record.data.toolTraces = [...record.data.toolTraces, ...result.toolTraces].slice(-TOOL_TRACE_MAX_ENTRIES)
       }
       // Todo snapshot is authoritative from the turn (live-written into the
       // per-conversation ChatSessionRuntime during the loop). Persist it so
@@ -1136,13 +1157,22 @@ export class CliSession {
   taskVerificationPorts(_actor: string): TaskVerificationPorts {
     if (!this.modelId || (!this.hasApiKey() && !this.hasCustomTransport)) throw new Error('CAPABILITY_UNAVAILABLE: self-review needs a configured model and transport')
     const review: NonNullable<TaskVerificationPorts['review']> = async (input, signal) => {
+      const reviewTurn = { ...input.turn, conversationId: `${input.turn.conversationId}-${randomUUID()}` }
+      let checks = input.checks
+      if (input.kind === 'independent') {
+        if (!input.runTests) throw new Error('CAPABILITY_UNAVAILABLE: evaluator test execution is unavailable')
+        const plan = await this.sendTurn([REVIEW_TEST_PLAN_INSTRUCTIONS,
+          JSON.stringify({ manifest: input.manifest, checks, criteria: input.criteria })].join('\n'), {}, signal, reviewTurn)
+        if (plan.cancelled || plan.toolTraces.some(trace => trace.status !== 'completed')) throw new Error('NOT_READY: evaluator planning did not complete')
+        checks = [...checks, ...await input.runTests(JSON.parse(plan.text), signal)]
+      }
       const result = await this.sendTurn([
         `${input.kind === 'independent' ? 'Independent read-only evaluation' : 'Implementor self-review'}. Review this exact code manifest and declared check evidence. Read relevant files before deciding.`,
         'Return only one JSON object with review and coverage. Include review.summary (up to 4000 characters) with concrete file findings and repair guidance. Never approve failing or insufficient evidence.',
         'Coverage must cite passing check IDs that actually demonstrate each acceptance criterion.',
-        JSON.stringify({ manifest: input.manifest, checks: input.checks, criteria: input.criteria }),
+        JSON.stringify({ manifest: input.manifest, checks, criteria: input.criteria }),
         JSON.stringify({ review: { kind: input.kind, verdict: 'approved|needs-fix|blocked', reviewedManifestHash: input.manifestHash, actor: input.actor }, coverage: input.criteria }),
-      ].join('\n'), {}, signal, { ...input.turn, conversationId: `${input.turn.conversationId}-${randomUUID()}` });
+      ].join('\n'), {}, signal, reviewTurn);
       if (result.cancelled) throw new Error('NOT_READY: review cancelled');
       if (result.toolTraces.some((trace) => trace.status !== 'completed')) throw new Error('NOT_READY: review tool failed or was refused');
       try { return JSON.parse(result.text) as Awaited<ReturnType<NonNullable<TaskVerificationPorts['review']>>> }

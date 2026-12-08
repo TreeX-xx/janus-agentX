@@ -45,6 +45,15 @@ describe('output token budgets', () => {
     expect(truncateModelText('hello', 'narrow it')).toBe('hello')
   })
 
+  it('bounds a single line, the notice and UTF-8 together', () => {
+    for (const input of ['a'.repeat(65536), '资料🌿'.repeat(24000)]) {
+      const projected = truncateModelText(input, 'Read a smaller range.', 512)
+      expect(Buffer.byteLength(projected)).toBeLessThanOrEqual(MODEL_TEXT_MAX_BYTES)
+      expect(estimateOutputTokens(projected)).toBeLessThanOrEqual(512)
+      expect(projected).toContain('Output truncated')
+      expect(projected).not.toContain('�')
+    }
+  })
   it('caps model text head-first with a narrower-query hint', () => {
     const text = Array.from({ length: MODEL_TEXT_MAX_LINES + 10 }, (_, i) => `line ${i}`).join('\n')
     const out = truncateModelText(text, 'Re-search narrower.')

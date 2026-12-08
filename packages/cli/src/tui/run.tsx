@@ -72,8 +72,7 @@ export async function runFullscreen(options: TuiOptions, io: FullscreenIO = {}):
   if (!created.hasApiKey()) {
     pushNotice('janus: no API key — entering without model access. Set one with /connect, /key <key>, --api-key, or JANUS_API_KEY.')
   }
-  // Every restart begins with a new empty conversation; previous ones are
-  // dropped. An explicit --conversation id opts back into resume.
+  // A blank startup keeps previous conversations available to resume.
   if (!options.conversationId) {
     await created.startFreshConversation()
   }
@@ -82,6 +81,8 @@ export async function runFullscreen(options: TuiOptions, io: FullscreenIO = {}):
       workspace: workspaceDir,
       model: created.getModelId(),
       baseUrl: options.baseUrl,
+      protocol: options.protocol,
+      toolProfile: options.toolProfile,
       apiKey: created.getApiKey() ?? options.apiKey,
       timeoutMs: options.timeoutMs,
       approvalMode: created.getApprovalMode(),

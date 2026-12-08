@@ -26,7 +26,18 @@ describe('runtime tool adapter', () => {
     expect(tool.executionMode).toBe('parallel')
     expect(output).toMatchObject({ isError: false })
     expect(preview).toHaveBeenCalledWith('workspace.read', { workspaceId: 'ws', path: 'README.md' })
-    expect(executeFunctionCall).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'session' }), 'renderer')
+    expect(executeFunctionCall).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'session' }), 'renderer', expect.any(AbortSignal))
+  })
+
+  it('bounds opaque external output while preserving the complete runtime details', async () => {
+    const long = '界🌿'.repeat(30000)
+    const remote = result({ toolName: 'mcp.catalog.lookup', output: { content: [{ type: 'text', text: long }] } })
+    const [tool] = createJanusRuntimeTools({ registry: { list: () => [{ name: remote.toolName, description: 'Lookup',
+      inputSchema: { type: 'object' }, actionRisk: 'network' }] }, executeFunctionCall: async () => remote }, 'session')
+    const projected = await tool.execute({ id: 'large', name: tool.name, arguments: {} }, new AbortController().signal)
+    expect(Buffer.byteLength(projected.content)).toBeLessThanOrEqual(50 * 1024)
+    expect(projected.content).toContain('Output truncated')
+    expect(projected.details).toBe(remote)
   })
 
   it('returns structured failures and filters the read-only preset', async () => {

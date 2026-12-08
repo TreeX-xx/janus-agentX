@@ -41,7 +41,8 @@ export interface SessionResolverPort {
 }
 
 export interface ToolExecutorPort {
-  executeFunctionCall(input: ExecuteToolInput, callerId: string): Promise<ToolResult>
+  prepareAllowlist?: (names: string[], signal?: AbortSignal) => Promise<void>
+  executeFunctionCall(input: ExecuteToolInput, callerId: string, signal?: AbortSignal): Promise<ToolResult>
   registry: {
     list(): ToolDefinition[]
     listManifests?(): ToolManifest[]

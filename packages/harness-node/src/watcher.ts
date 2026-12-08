@@ -70,11 +70,20 @@ export async function watchNotes(root: string, listener: (events: WatchEvent[]) 
   let prev = await snapshot(root);
   let timer: NodeJS.Timeout | null = null;
   let closed = false;
+  let scanning: Promise<unknown> = Promise.resolve();
+  const rescan = (): Promise<WatchEvent[]> => {
+    const run = scanning.then(async () => {
+      const next = await snapshot(root);
+      const events = await diff(root, prev, next);
+      prev = next;
+      return events;
+    });
+    scanning = run.catch(() => undefined);
+    return run;
+  };
   const fire = async (): Promise<void> => {
-    if (closed) return;
-    const events = await diff(root, prev);
-    prev = await snapshot(root);
-    if (events.length > 0) listener(events);
+    const events = await rescan();
+    if (!closed && events.length > 0) listener(events);
   };
   const schedule = (): void => {
     if (closed || timer) return;
@@ -96,22 +105,19 @@ export async function watchNotes(root: string, listener: (events: WatchEvent[]) 
   } catch {
     // No notes dir yet; rescan covers later creation.
   }
+  // Catch changes between the initial snapshot and OS watcher registration.
+  schedule();
   return {
     close: () => {
       closed = true;
       if (timer) clearTimeout(timer);
       for (const w of watchers) w.close();
     },
-    rescan: async () => {
-      const events = await diff(root, prev);
-      prev = await snapshot(root);
-      return events;
-    },
+    rescan,
   };
 }
 
-async function diff(root: string, prev: Map<string, string>): Promise<WatchEvent[]> {
-  const next = await snapshot(root);
+async function diff(root: string, prev: Map<string, string>, next: Map<string, string>): Promise<WatchEvent[]> {
   const events: WatchEvent[] = [];
   for (const [rel, hash] of next) {
     if (prev.get(rel) !== hash) {

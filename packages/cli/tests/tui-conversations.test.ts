@@ -2,7 +2,7 @@
  * Multi-conversation registry: lifecycle, refs, file persistence,
  * session isolation, and REPL wiring. Stub transport, no network.
  */
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -138,7 +138,7 @@ describe('ConversationRegistry', () => {
     expect(registry.list()).toHaveLength(1)
   })
 
-  it('freshStart opens one empty conversation and drops previous ones', async () => {
+  it('freshStart opens a blank conversation and preserves both resumable conversations', async () => {
     const store = memoryConversationStore([
       { id: 'old-1', title: 'stale one', createdAt: 1, updatedAt: 1, messages: [{ role: 'user', content: 'stale-marker' }], toolTraces: [] },
       { id: 'old-2', title: 'stale two', createdAt: 2, updatedAt: 2, messages: [], toolTraces: [] },
@@ -147,14 +147,60 @@ describe('ConversationRegistry', () => {
     expect(registry.list()).toHaveLength(2)
     const freshId = await registry.freshStart()
     expect(registry.getActiveId()).toBe(freshId)
-    expect(registry.list()).toHaveLength(1)
+    expect(registry.list()).toHaveLength(3)
     expect(registry.list()[0].title).toBe(DEFAULT_CONVERSATION_TITLE)
     expect(registry.getActive().data.messages).toHaveLength(0)
-    expect(await store.list()).toHaveLength(1)
+    expect(await store.list()).toHaveLength(3)
   })
 })
 
 describe('CliSession conversations', () => {
+  it.each(['cancel', 'error'])('retains one completed receipt across a later model %s', async mode => {
+    const dir = mkdtempSync(join(tmpdir(), 'janus-receipt-'))
+    const history = join(dir, 'history')
+    const controller = new AbortController()
+    let rounds = 0
+    const session = await CliSession.create({ workspace: dir, model: 'fixture', env: {}, store: fileConversationStore(history),
+      streamTextFn: async () => {
+        if (++rounds === 1) return { textStream: (async function* () {})(), fullStream: (async function* () {
+          yield { type: 'tool-call', toolCallId: 'write-1', toolName: 'workspace_create', args: { path: 'receipt.txt', content: 'done' } }
+          yield { type: 'finish', finishReason: 'tool-calls' }
+        })() }
+        const [saved] = await fileConversationStore(history).list()
+        expect(saved.toolTraces).toMatchObject([{ callId: 'write-1', status: 'completed' }])
+        if (mode === 'error') throw new Error('model unavailable')
+        controller.abort()
+        return { textStream: (async function* () {})() }
+      } })
+    if (isSessionValidationError(session)) throw new Error(session.message)
+    try {
+      const turn = session.sendTurn('Create receipt.txt', {}, controller.signal)
+      if (mode === 'error') await expect(turn).rejects.toThrow('model unavailable')
+      else expect((await turn).cancelled).toBe(true)
+      expect(readFileSync(join(dir, 'receipt.txt'), 'utf8')).toBe('done')
+    } finally { await session.close() }
+    const [saved] = await fileConversationStore(history).list()
+    expect(saved.messages[0].role).toBe('user')
+    expect(saved.toolTraces).toMatchObject([{ callId: 'write-1', toolName: 'workspace.create', status: 'completed' }])
+  })
+
+  it('replays a legacy snapshot, a torn append and ordered concurrent saves', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'janus-journal-'))
+    const file = join(dir, 'legacy.jsonl')
+    writeFileSync(file, JSON.stringify({ id: 'legacy', title: 'old', messages: [{ role: 'user', content: 'old' }] }))
+    const store = fileConversationStore(dir)
+    const [data] = await store.list()
+    appendFileSync(file, '\n{"torn":')
+    data.messages.push({ role: 'assistant', content: 'first' })
+    const one = store.save(data)
+    data.messages.push({ role: 'user', content: 'second' })
+    await Promise.all([one, store.save(data)])
+    const records = await fileConversationStore(dir).list()
+    expect(records[0].messages.map(message => message.content)).toEqual(['old', 'first', 'second'])
+    const entries = readFileSync(file, 'utf8').trim().split('\n').filter(line => line.includes('"format"')).map(line => JSON.parse(line))
+    expect(entries.map(entry => entry.messages.length)).toEqual([1, 1])
+  })
+
   it('isolates histories per conversation and derives titles', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'janus-conv-isolation-'))
     const captured: unknown[][] = []
@@ -252,7 +298,7 @@ describe('runRepl conversations', () => {
     expect(err.join('')).toBe('')
   })
 
-  it('starts fresh on launch: previous conversations are dropped', async () => {
+  it('starts with a blank view and makes previous conversations available in the switcher', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'janus-repl-fresh-'))
     const store = memoryConversationStore([
       { id: 'stale-id', title: 'stale-marker', createdAt: 1, updatedAt: 1, messages: [{ role: 'user', content: 'stale-marker question' }], toolTraces: [] },
@@ -273,9 +319,10 @@ describe('runRepl conversations', () => {
     )
     expect(code).toBe(0)
     const all = out.join('')
-    expect(all).toContain('1 conversation')
-    expect(all).not.toContain('stale-marker')
-    expect(await store.list()).toHaveLength(1)
+    expect(all).toContain('2 conversations')
+    expect(all).toContain('1* New conversation (0 turns)')
+    expect(all).toContain('stale-marker')
+    expect(await store.list()).toHaveLength(2)
   })
 
   it('explicit --conversation still resumes instead of fresh-starting', async () => {

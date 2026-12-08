@@ -13,6 +13,9 @@ export interface ProviderEntry {
   id: string
   name?: string
   baseURL?: string
+  protocol?: 'responses' | 'chat-completions'
+  /** Enables stored Responses continuations within a single turn. */
+  incrementalResponses?: boolean
   /** Env var holding this provider's key (e.g. "DEEPSEEK_API_KEY"). Secrets never touch disk. */
   apiKeyEnv?: string
   modelId?: string
@@ -66,6 +69,8 @@ function sanitizeEntry(value: unknown): ProviderEntry | null {
     id: record.id.trim(),
     name: optionalString(record.name),
     baseURL: optionalString(record.baseURL),
+    protocol: record.protocol === 'responses' || record.protocol === 'chat-completions' ? record.protocol : undefined,
+    incrementalResponses: record.incrementalResponses === true ? true : undefined,
     apiKeyEnv: optionalEnvName(record.apiKeyEnv),
     modelId: optionalString(record.modelId),
     models: strings(record.models),

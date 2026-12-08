@@ -292,6 +292,11 @@ describe('harness mode shell', () => {
     const streamTextFn: ChatTurnPorts['streamTextFn'] = async (options) => {
       const messages = options.messages as Array<{ role: string; content: string }>;
       const prompt = messages.filter((message) => message.role === 'user').at(-1)!.content;
+      if (prompt.startsWith('Independent evaluator:')) {
+        const { criteria, checks } = JSON.parse(prompt.split('\n').at(-1)!)
+        const plan = { tests: [{ name: 'rerun the accepted verification', criteria, checkId: checks[0].id }] }
+        return { textStream: (async function* () { yield JSON.stringify(plan) })() }
+      }
       if (!prompt.includes('Return only one JSON object')) {
         expect(JSON.stringify(messages)).toContain(':implementor:');
         if (!stages.includes('implement')) {

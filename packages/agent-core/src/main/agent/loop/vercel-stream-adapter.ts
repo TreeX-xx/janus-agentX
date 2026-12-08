@@ -333,7 +333,7 @@ export function createVercelStream(options: {
                 throw new RetryableAttemptFailed(error.message, { cause: part.error })
               }
               attemptEmit({ type: 'model_error', error })
-              throw new Error(error.message)
+              throw part.error instanceof Error ? part.error : new Error(error.message, { cause: part.error })
             }
           }
         }

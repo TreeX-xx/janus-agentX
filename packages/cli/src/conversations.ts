@@ -6,11 +6,11 @@
  * wires the file store (`~/.janus/history/<id>.jsonl`); JanusX keeps its
  * `janusChat` IPC and can adapt this registry later without touching turns.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFile, mkdir, readdir, readFile, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { ChatSessionRuntime, type ChatTodoItem, type ChatToolTraceEntry } from '@janus-agent/chat-core'
+import { ChatSessionRuntime, TOOL_TRACE_MAX_ENTRIES, type ChatTodoItem, type ChatToolTraceEntry } from '@janus-agent/chat-core'
 
 export const DEFAULT_CONVERSATION_TITLE = 'New conversation'
 export const MAX_TITLE_CHARS = 80
@@ -106,52 +106,109 @@ export function defaultHistoryDir(): string {
   return join(homedir(), '.janus', 'history')
 }
 
+// Note: .agents/notes/agent/harness-reliability.md — legacy snapshots are valid first journal entries.
+interface ConversationUpdate {
+  format: 'janus-conversation-update-v1'
+  title: string
+  updatedAt: number
+  messages: PersistedMessage[]
+  resetMessages?: boolean
+  receipts: ChatToolTraceEntry[]
+  resetReceipts?: boolean
+  todos: ChatTodoItem[]
+  compactionSummary?: string
+  compactionKey?: string
+}
+
+function applyUpdate(data: PersistedConversation, update: ConversationUpdate): void {
+  if (!Array.isArray(update.messages) || !Array.isArray(update.receipts) || !Array.isArray(update.todos)
+    || typeof update.title !== 'string' || typeof update.updatedAt !== 'number'
+    || update.receipts.some(receipt => !receipt || typeof receipt.toolName !== 'string')) throw new Error('Invalid conversation journal update')
+  data.title = update.title
+  data.updatedAt = update.updatedAt
+  if (update.resetMessages) data.messages = []
+  data.messages.push(...sanitizeMessages(update.messages))
+  if (update.resetReceipts) data.toolTraces = []
+  for (const receipt of update.receipts) {
+    if (receipt.callId) data.toolTraces = data.toolTraces.filter(previous =>
+      previous.callId !== receipt.callId || previous.turnId !== receipt.turnId)
+    data.toolTraces.push(receipt)
+  }
+  data.toolTraces = data.toolTraces.slice(-TOOL_TRACE_MAX_ENTRIES)
+  data.todos = sanitizeTodos(update.todos)
+  data.compactionSummary = update.compactionSummary
+  data.compactionKey = update.compactionKey
+}
+
 export function fileConversationStore(
   dir: string = defaultHistoryDir(),
   onError?: (error: unknown, operation: 'list' | 'save' | 'remove') => void,
 ): ConversationStorePort {
-  const fileFor = (id: string): string => join(dir, `${id}.jsonl`)
+  const previous = new Map<string, PersistedConversation>()
+  let writes: Promise<void> = Promise.resolve()
+  const queue = (operation: () => Promise<void>, kind: 'save' | 'remove') => {
+    writes = writes.then(operation).catch(error => { onError?.(error, kind) })
+    return writes
+  }
+  const fileFor = (id: string) => {
+    if (!id || id !== basename(id) || /[\\\\/]/.test(id)) throw new Error('Invalid conversation identifier')
+    return join(dir, id + '.jsonl')
+  }
+  const snapshot = (data: PersistedConversation) => ({ ...data, messages: data.messages.slice(), toolTraces: data.toolTraces.slice(),
+    todos: data.todos?.slice() ?? [] })
   return {
-    list: async () => {
-      try {
-        mkdirSync(dir, { recursive: true })
-      } catch (error) {
-        onError?.(error, 'list')
-        return []
-      }
-      let files: string[] = []
-      try {
-        files = readdirSync(dir).filter((file) => file.endsWith('.jsonl'))
-      } catch (error) {
-        onError?.(error, 'list')
-        return []
-      }
+    async list() {
+      await writes
       const conversations: PersistedConversation[] = []
-      for (const file of files) {
-        try {
-          const parsed: unknown = JSON.parse(readFileSync(join(dir, file), 'utf8'))
-          const sanitized = sanitizeConversation(parsed)
-          if (sanitized) conversations.push(sanitized)
-        } catch (error) {
-          onError?.(error, 'list')
+      try {
+        await mkdir(dir, { recursive: true })
+        for (const name of await readdir(dir)) {
+          if (!name.endsWith('.jsonl')) continue
+          let data: PersistedConversation | null = null
+          let contents: string
+          try { contents = await readFile(join(dir, name), 'utf8') }
+          catch (error) { onError?.(error, 'list'); continue }
+          for (const line of contents.split('\n')) {
+            if (!line.trim()) continue
+            try {
+              const entry = JSON.parse(line)
+              if (entry?.format === 'janus-conversation-update-v1' && data) applyUpdate(data, entry)
+              else if (entry?.id && name === entry.id + '.jsonl') data = sanitizeConversation(entry)
+            } catch (error) { onError?.(error, 'list') } // retain verified entries across a torn append
+          }
+          if (data && name === data.id + '.jsonl') {
+            previous.set(data.id, snapshot(data))
+            conversations.push(data)
+          }
         }
-      }
+      } catch (error) { onError?.(error, 'list') }
       return conversations
     },
-    save: async (conversation) => {
-      try {
-        mkdirSync(dir, { recursive: true })
-        writeFileSync(fileFor(conversation.id), `${JSON.stringify(conversation)}\n`, 'utf8')
-      } catch (error) {
-        onError?.(error, 'save')
-      }
+    save(conversation) {
+      const next = snapshot(conversation)
+      return queue(async () => {
+        const prior = previous.get(next.id)
+        let entry: PersistedConversation | ConversationUpdate = next
+        if (prior) {
+          const count = prior.messages.length
+          const extendsHistory = count <= next.messages.length && prior.messages.every((message, index) =>
+            message === next.messages[index] || (message.content === next.messages[index].content && message.role === next.messages[index].role))
+          entry = { format: 'janus-conversation-update-v1', title: next.title, updatedAt: next.updatedAt,
+            messages: next.messages.slice(extendsHistory ? count : 0), resetMessages: !extendsHistory || undefined,
+            receipts: next.toolTraces.filter(trace => !prior.toolTraces.includes(trace)),
+            resetReceipts: !next.toolTraces.length && !!prior.toolTraces.length || undefined,
+            todos: next.todos, compactionSummary: next.compactionSummary, compactionKey: next.compactionKey }
+        }
+        await mkdir(dir, { recursive: true })
+        await appendFile(fileFor(next.id), '\n' + JSON.stringify(entry) + '\n', { mode: 0o600 })
+        previous.set(next.id, next)
+      }, 'save')
     },
-    remove: async (id) => {
-      try {
-        if (existsSync(fileFor(id))) unlinkSync(fileFor(id))
-      } catch (error) {
-        onError?.(error, 'remove')
-      }
+    remove(id) {
+      return queue(async () => {
+        await rm(fileFor(id), { force: true })
+        previous.delete(id)
+      }, 'remove')
     },
   }
 }
@@ -345,20 +402,10 @@ export class ConversationRegistry {
     await this.persist(record.data.id)
   }
 
-  /**
-   * Fresh start: opens a new empty conversation and drops every previous
-   * one (memory + store files), so each TUI launch begins with a clean
-   * slate instead of resuming the last conversation.
-   */
+  /** Start a blank interactive view while retaining durable sessions available to /resume. */
   async freshStart(): Promise<string> {
-    const freshId = this.createRecord({ title: DEFAULT_CONVERSATION_TITLE })
-    for (const id of [...this.records.keys()]) {
-      if (id === freshId) continue
-      this.records.delete(id)
-      await this.store.remove(id)
-    }
-    this.activeId = freshId
-    await this.persist(freshId)
-    return freshId
+    const active = this.getActive().data
+    if (!active.messages.length && !active.toolTraces.length && !active.todos?.length && active.title === DEFAULT_CONVERSATION_TITLE) return active.id
+    return this.create()
   }
 }

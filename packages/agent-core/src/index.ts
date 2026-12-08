@@ -126,3 +126,5 @@ export type {
 
 export { toolSchemaToZod } from './main/agent/runtime/tool-schema'
 export type { ToolJsonSchema } from './main/agent/runtime/tool-schema'
+
+export { truncateModelText } from './main/agent/runtime/tools/output-budget'

@@ -18,6 +18,14 @@ import {
 } from '../src/main/llm/chat-pure'
 
 describe('mutation intent', () => {
+  it('distinguishes asking for advice from delegating an edit', () => {
+    for (const question of ['请解释如何修复这个报错。', 'What does git commit --amend change?', 'How do I edit a file?', 'Please explain how to fix it']) {
+      expect(hasExplicitWorkspaceMutationIntent(question)).toBe(false)
+    }
+    for (const directive of ['请直接修复这个报错', 'Could you please fix this file?', 'Explain the failure, then fix the file']) {
+      expect(hasExplicitWorkspaceMutationIntent(directive)).toBe(true)
+    }
+  })
   it('detects explicit edit requests and read-only guards', () => {
     expect(hasExplicitWorkspaceMutationIntent('帮我修改这个文件')).toBe(true)
     expect(hasExplicitWorkspaceMutationIntent('please fix the bug')).toBe(true)

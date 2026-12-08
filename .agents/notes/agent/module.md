@@ -5,7 +5,7 @@
   "kind": "module",
   "lifecycle": "accepted",
   "created": "2026-10-07",
-  "updated": "2026-10-29T07:28:01.650Z",
+  "updated": "2026-12-08T06:55:08.623Z",
   "moduleState": "implemented",
   "parent": "note://62b44166-82f0-41ff-838d-e2b02388ed06/a8df9255-0ba8-416f-8a68-429459957600"
 }
@@ -32,3 +32,5 @@ Chat repair follows the latest tool batch's execution error flags. Successful do
 The JanusX README recording exposed the previous status-field heuristic: successful focus and write operations incorrectly requested repair. The orchestrator now tracks `tool_execution_end.isError` by call ID through the batch boundary. This preserves existing repair limits without maintaining a list of every tool's domain statuses.
 
 Verification: `npm run test --workspace=@janus-agent/janus-agent -- tests/chat-turn.test.ts tests/chat-turn-maintenance.test.ts` passes 29 tests, including four domain-status regressions, actual failure repair, denied approvals and successful correction. `npm run build --workspace=@janus-agent/janus-agent` passes. These are Main checks, not independent review.
+
+[Harness 响应、工具调用与会话恢复](harness-reliability.md)维护共享引擎与独立 CLI 的场景选择、执行次序、模型结果预算及传输验证。
